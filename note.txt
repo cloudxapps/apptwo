@@ -61,9 +61,7 @@ WHERE CONVERT_TIMEZONE('UTC','America/New_York', c.conv_start)::date = p.report_
 ORDER BY c.conv_start;
 
 -----------------------
-
-
--- Short version: conversation_id only.
+-- Short version with detail columns.
 -- Inbound voice calls on the report date that hit H_Member_IVR or H_Provider_IVR,
 -- were handled by the Dialogflow bot, never reached an agent, ended in the IVR,
 -- and have IsContained NOT set (no true/false value). Test calls and duplicate PCI legs removed.
@@ -73,21 +71,25 @@ WITH params AS (
 ),
 conv AS (
     SELECT s.conversation_id,
-           MIN(s.conversation_start)                                              AS conv_start,
-           MAX(s.segment_end)                                                     AS conv_end,
-           MAX(IFF(LOWER(s.purpose) IN ('customer','external'), s.ani, NULL))     AS caller_ani,
-           MAX(LOWER(s.originating_direction)) = 'inbound'                        AS is_inbound,
-           COUNT_IF(LOWER(s.media_type) = 'voice')    > 0                         AS has_voice,
-           COUNT_IF(LOWER(s.media_type) = 'callback') > 0                         AS has_callback,
-           COUNT_IF(s.flow_name = 'PCI_PAL_Outbound') > 0                         AS is_pci_leg1,
-           COUNT_IF(s.flow_name = 'PCI_PAL_Inbound')  > 0                         AS is_pci_leg2,
-           COUNT_IF(STARTSWITH(LOWER(s.flow_name), 'test_')) > 0                  AS is_test,
-           COUNT_IF(s.flow_name = 'H_Member_IVR')     > 0                         AS hit_member_ivr,
-           COUNT_IF(s.flow_name = 'H_Provider_IVR')   > 0                         AS hit_provider_ivr,
+           MIN(s.conversation_start) AS conv_start,
+           MAX(s.segment_end)        AS conv_end,
+           MAX(IFF(LOWER(s.purpose) IN ('customer','external'), s.ani, NULL)) AS caller_ani,
+           MAX(LOWER(s.originating_direction)) = 'inbound'   AS is_inbound,
+           COUNT_IF(LOWER(s.media_type) = 'voice')    > 0    AS has_voice,
+           COUNT_IF(LOWER(s.media_type) = 'callback') > 0    AS has_callback,
+           COUNT_IF(s.flow_name = 'PCI_PAL_Outbound') > 0    AS is_pci_leg1,
+           COUNT_IF(s.flow_name = 'PCI_PAL_Inbound')  > 0    AS is_pci_leg2,
+           COUNT_IF(STARTSWITH(LOWER(s.flow_name), 'test_')) > 0 AS is_test,
+           COUNT_IF(s.flow_name = 'H_Member_IVR')     > 0    AS hit_member_ivr,
+           COUNT_IF(s.flow_name = 'H_Provider_IVR')   > 0    AS hit_provider_ivr,
            COUNT_IF(s.flow_name IN ('SO_PRS','ES_RX','ES_CPO','ES_PECO','ES_BC_P_PC')) > 0 AS hit_provider_flow,
-           COUNT_IF(LOWER(s.purpose) = 'agent') > 0                               AS reached_agent,
+           COUNT_IF(LOWER(s.purpose) = 'agent') > 0          AS reached_agent,
            MAX_BY(LOWER(s.purpose), IFF(LOWER(s.purpose) NOT IN ('customer','external'),
-                  s.segment_end, NULL))                                           AS ended_in
+                  s.segment_end, NULL))                      AS ended_in,
+           MAX_BY(LOWER(s.disconnect_type), IFF(LOWER(s.purpose) IN ('customer','external'),
+                  s.segment_end, NULL))                      AS caller_disconnect,
+           MIN_BY(s.flow_name, IFF(LOWER(s.purpose) = 'ivr' AND s.flow_name IS NOT NULL,
+                  s.segment_start, NULL))                    AS entry_flow
     FROM A3S_GCD.PUBLIC.CONVERSATIONS_SEGMENT_FACT s
     CROSS JOIN params p
     WHERE CONVERT_TIMEZONE('UTC','America/New_York', s.conversation_start)::date
@@ -96,33 +98,45 @@ conv AS (
 ),
 attr AS (
     SELECT conversation_id,
+           MAX(IFF(LOWER(keyname) = 'ivr_option', UPPER(TRIM(value)), NULL))              AS ivr_option,
            MAX(IFF(LOWER(keyname) = 'iscontained', NULLIF(LOWER(TRIM(value)), ''), NULL)) AS iscontained,
            MAX(IFF(LOWER(keyname) = 'isroutingoverridefound', LOWER(TRIM(value)), NULL))  AS override_found,
            COUNT_IF(LOWER(keyname) IN ('dialogflowinputvariables','intent_ivr','providerintent')) > 0 AS reached_bot
     FROM A3S_GCD.PUBLIC.ATTRIBUTES
-    WHERE LOWER(keyname) IN ('iscontained','isroutingoverridefound',
+    WHERE LOWER(keyname) IN ('ivr_option','iscontained','isroutingoverridefound',
                              'dialogflowinputvariables','intent_ivr','providerintent')
       AND conversation_id IN (SELECT conversation_id FROM conv)
     GROUP BY conversation_id
 )
-SELECT c.conversation_id
+SELECT c.conversation_id                                            AS "Conversation ID",
+       CASE WHEN a.ivr_option = 'MEMBER'                              THEN 'Member'
+            WHEN a.ivr_option = 'PROVIDER'                            THEN 'Provider'
+            WHEN c.hit_provider_ivr AND NOT c.hit_member_ivr          THEN 'Provider'
+            WHEN c.hit_member_ivr   AND NOT c.hit_provider_ivr        THEN 'Member'
+            ELSE 'Mixed' END                                        AS "Call Type",
+       CONVERT_TIMEZONE('UTC','America/New_York', c.conv_start)     AS "Call Start (ET)",
+       CONVERT_TIMEZONE('UTC','America/New_York', c.conv_end)       AS "Call End (ET)",
+       DATEDIFF(second, c.conv_start, c.conv_end)                   AS "Duration (sec)",
+       ROUND(DATEDIFF(second, c.conv_start, c.conv_end) / 60.0, 1)  AS "Duration (min)",
+       a.ivr_option                                                 AS "IVR Option",
+       c.entry_flow                                                 AS "Entry Flow",
+       COALESCE(a.iscontained, '(not set)')                         AS "IsContained",
+       IFF(c.reached_agent, 'Y', 'N')                               AS "Reached Agent",
+       c.caller_disconnect                                          AS "Caller Disconnect Type"
 FROM conv c
 CROSS JOIN params p
 LEFT JOIN attr a ON a.conversation_id = c.conversation_id
 WHERE CONVERT_TIMEZONE('UTC','America/New_York', c.conv_start)::date = p.report_date
   AND c.is_inbound AND c.has_voice AND NOT c.has_callback
   AND NOT c.is_test
-  AND (c.hit_member_ivr OR c.hit_provider_ivr)               -- Member or Provider IVR
+  AND (c.hit_member_ivr OR c.hit_provider_ivr)                       -- Member or Provider IVR
   AND (COALESCE(a.reached_bot, FALSE) OR a.override_found = 'true')  -- handled by Dialogflow bot
-  AND a.iscontained IS NULL                                  -- IsContained not set (not true/false)
+  AND a.iscontained IS NULL                                          -- IsContained not set
   AND NOT c.reached_agent
   AND c.ended_in = 'ivr'
-  -- drop PCI leg 1 when a matching PCI leg 2 exists (same caller, within the call or 2 min)
-  AND NOT (c.is_pci_leg1 AND EXISTS (
+  AND NOT (c.is_pci_leg1 AND EXISTS (                                -- drop duplicate PCI leg
         SELECT 1 FROM conv l2
         WHERE l2.is_pci_leg2 AND l2.is_inbound AND l2.caller_ani = c.caller_ani
           AND (l2.conv_start BETWEEN c.conv_start AND DATEADD(minute, 2, c.conv_start)
                OR l2.conv_start BETWEEN c.conv_start AND c.conv_end)))
-ORDER BY c.conv_start;
-
-----------------------------------
+ORDER BY "Call Type", "Call Start (ET)";
