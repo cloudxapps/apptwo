@@ -1,3 +1,146 @@
+WITH params AS (
+  SELECT DATEADD(day, -1, CONVERT_TIMEZONE('America/New_York', CURRENT_TIMESTAMP())::date) AS report_date
+  -- fixed day: SELECT '2026-12-14'::date AS report_date
+),
+conv AS (
+  SELECT s.conversation_id,
+         MIN(s.conversation_start)                                          AS conv_start,
+         MAX(s.segment_end)                                                 AS conv_end,
+         MAX(LOWER(s.originating_direction))                                AS direction,
+         COUNT_IF(LOWER(s.media_type) = 'voice')    > 0                     AS has_voice,
+         COUNT_IF(LOWER(s.media_type) = 'callback') > 0                     AS has_callback,
+         MAX(IFF(LOWER(s.purpose) IN ('customer','external'), s.ani, NULL)) AS caller_ani,
+         COUNT_IF(s.flow_name = 'PCI_PAL_Outbound') > 0                     AS is_pci_leg1,
+         COUNT_IF(s.flow_name = 'PCI_PAL_Inbound')  > 0                     AS is_pci_leg2,
+         COUNT_IF(STARTSWITH(LOWER(s.flow_name), 'test_')) > 0              AS is_test,
+         COUNT_IF(s.flow_name = 'H_Member_IVR')   > 0                       AS hit_member_ivr,
+         COUNT_IF(s.flow_name = 'H_Provider_IVR') > 0                       AS hit_provider_ivr,
+         MIN(IFF(s.flow_name IN ('H_Member_IVR','H_Provider_IVR'), s.segment_start, NULL)) AS gdf_start,
+         COUNT_IF(LOWER(s.purpose) = 'agent') > 0                           AS reached_agent,
+         MAX_BY(LOWER(s.purpose), IFF(LOWER(s.purpose) NOT IN ('customer','external'),
+                                      s.segment_end, NULL))                 AS ended_in,
+         MIN_BY(s.flow_name, IFF(LOWER(s.purpose) = 'ivr' AND s.flow_name IS NOT NULL,
+                                 s.segment_start, NULL))                    AS entry_flow,
+         RIGHT(REGEXP_REPLACE(
+           MIN_BY(COALESCE(s.dnis, s.session_dnis),
+                  IFF(LOWER(s.purpose) IN ('customer','external'), s.segment_start, NULL)),
+           '[^0-9]', ''), 10)                                               AS dialled_number
+  FROM A3S_GCD.PUBLIC.CONVERSATIONS_SEGMENT_FACT s
+  CROSS JOIN params p
+  WHERE CONVERT_TIMEZONE('UTC','America/New_York', s.conversation_start)::date
+        BETWEEN DATEADD(day, -30, p.report_date) AND DATEADD(day, 1, p.report_date)
+  GROUP BY s.conversation_id
+),
+attr AS (
+  SELECT conversation_id,
+         MAX(IFF(LOWER(keyname) = 'ivr_option', UPPER(TRIM(value)), NULL))             AS ivr_option,
+         MAX(IFF(LOWER(keyname) = 'callertype', UPPER(TRIM(value)), NULL))             AS caller_type,
+         MAX(IFF(LOWER(keyname) = 'isroutingoverridefound', LOWER(TRIM(value)), NULL)) AS override_found,
+         MAX(IFF(LOWER(keyname) = 'iscontained', LOWER(TRIM(value)), NULL))            AS iscontained,
+         COUNT_IF(LOWER(keyname) IN ('dialogflowinputvariables','intent_ivr','providerintent')) > 0 AS reached_bot
+  FROM A3S_GCD.PUBLIC.ATTRIBUTES
+  WHERE LOWER(keyname) IN ('ivr_option', 'callertype', 'isroutingoverridefound', 'iscontained',
+                           'dialogflowinputvariables', 'intent_ivr', 'providerintent')
+    AND conversation_id IN (SELECT conversation_id FROM conv)
+  GROUP BY conversation_id
+),
+number_map AS (
+  SELECT c.dialled_number,
+         COUNT(*)                                AS calls,
+         COUNT_IF(a.ivr_option = 'MEMBER')       AS member_calls,
+         COUNT_IF(a.ivr_option = 'PROVIDER')     AS provider_calls,
+         CASE WHEN member_calls + provider_calls < 0.2 * calls             THEN 'Other'
+              WHEN member_calls   >= 0.9 * (member_calls + provider_calls) THEN 'Member'
+              WHEN provider_calls >= 0.9 * (member_calls + provider_calls) THEN 'Provider'
+              ELSE 'Mixed' END                  AS number_type
+  FROM conv c
+  CROSS JOIN params p
+  LEFT JOIN attr a ON a.conversation_id = c.conversation_id
+  WHERE c.direction = 'inbound' AND c.has_voice AND NOT c.is_test
+    AND CONVERT_TIMEZONE('UTC','America/New_York', c.conv_start)::date < p.report_date
+  GROUP BY c.dialled_number
+),
+day_calls AS (
+  SELECT c.* FROM conv c CROSS JOIN params p
+  WHERE CONVERT_TIMEZONE('UTC','America/New_York', c.conv_start)::date = p.report_date
+    AND NOT c.is_test
+),
+pci_duplicates AS (
+  SELECT DISTINCT l1.conversation_id
+  FROM day_calls l1
+  JOIN conv l2
+    ON l2.is_pci_leg2 AND l2.direction = 'inbound' AND l2.caller_ani = l1.caller_ani
+   AND (l2.conv_start BETWEEN l1.conv_start AND DATEADD(minute, 2, l1.conv_start)
+        OR l2.conv_start BETWEEN l1.conv_start AND l1.conv_end)
+  WHERE l1.is_pci_leg1 AND l1.direction = 'inbound'
+),
+received AS (
+  SELECT d.*
+  FROM day_calls d
+  LEFT JOIN pci_duplicates x ON x.conversation_id = d.conversation_id
+  WHERE d.direction = 'inbound' AND d.has_voice AND NOT d.has_callback
+    AND x.conversation_id IS NULL
+),
+classified AS (
+  SELECT r.conversation_id,
+         r.conv_start,
+         r.gdf_start,
+         r.reached_agent,
+         r.ended_in,
+         r.hit_member_ivr,
+         r.hit_provider_ivr,
+         a.iscontained,
+         (COALESCE(a.reached_bot, FALSE) OR COALESCE(a.override_found, '') = 'true') AS handled_by_gdf,
+         CASE
+           WHEN a.ivr_option = 'MEMBER'   THEN 'Member'
+           WHEN a.ivr_option = 'PROVIDER' THEN 'Provider'
+           WHEN a.ivr_option = 'MENU' THEN
+             CASE WHEN r.hit_provider_ivr AND NOT r.hit_member_ivr THEN 'Provider'
+                  WHEN r.hit_member_ivr AND NOT r.hit_provider_ivr THEN 'Member'
+                  WHEN a.caller_type = 'PROVIDER'                  THEN 'Provider'
+                  WHEN a.caller_type = 'MEMBER'                    THEN 'Member'
+                  WHEN r.entry_flow IN ('ES_CPO','ES_PECO','ES_RX')
+                    OR STARTSWITH(UPPER(r.entry_flow), 'ES_BC_P_')  THEN 'Provider'
+                  WHEN r.entry_flow IN ('SO_Web','H_GECX_SelfService') THEN 'Other'
+                  WHEN STARTSWITH(UPPER(r.entry_flow), 'ES_')
+                    OR r.entry_flow = 'SO_ISMG'                    THEN 'Member'
+                  ELSE 'Other' END
+           WHEN a.ivr_option IS NOT NULL                           THEN 'Other'
+           WHEN r.entry_flow = 'IT_Helpdesk'                       THEN 'Other'
+           WHEN STARTSWITH(UPPER(r.entry_flow), 'CM_')
+             OR r.entry_flow IN ('CFI', 'CFI_ASSOC', 'BCBS_OutOfService') THEN 'Other'
+           WHEN r.is_pci_leg1 AND mp.number_type IN ('Member','Provider') THEN mp.number_type
+           WHEN m.number_type IN ('Member','Provider')             THEN m.number_type
+           ELSE 'Other'
+         END AS call_type
+  FROM received r
+  LEFT JOIN attr a        ON a.conversation_id = r.conversation_id
+  LEFT JOIN number_map m  ON m.dialled_number  = r.dialled_number
+  LEFT JOIN number_map mp ON r.is_pci_leg1
+                         AND mp.dialled_number = '555111' || RIGHT(r.dialled_number, 4)
+)
+SELECT TO_VARCHAR(COALESCE(gdf_start, conv_start), 'YYYY-MM-DD HH24:MI:SS.FF6') || ' UTC' AS "request_time",
+       conversation_id                                                   AS "CID",
+       CASE WHEN iscontained = 'true'  AND NOT reached_agent             THEN 'Contained'
+            WHEN iscontained = 'false' OR reached_agent                  THEN 'Transferred'
+            WHEN ended_in = 'ivr'                                        THEN 'Abandoned in IVR'
+            ELSE                                                              'Other'
+       END                                                               AS "call_closure",
+       call_type                                                         AS "Call Type",
+       CASE WHEN iscontained = 'true'  AND NOT reached_agent             THEN 'Contained'
+            WHEN reached_agent                                           THEN 'Answered by agent'
+            WHEN iscontained = 'false' AND ended_in = 'acd'              THEN 'Abandoned in queue'
+            WHEN iscontained = 'false'                                   THEN 'Not answered (other)'
+            WHEN ended_in = 'ivr'                                        THEN 'Abandoned in IVR'
+            ELSE                                                              'No contained flag'
+       END                                                               AS "Closure Detail"
+FROM classified
+WHERE call_type IN ('Member', 'Provider')
+  AND handled_by_gdf
+  AND (hit_member_ivr OR hit_provider_ivr)
+ORDER BY COALESCE(gdf_start, conv_start) DESC;
+======================================
+
 -- Short version: conversation_id only.
 -- Inbound voice calls on the report date that hit H_Member_IVR or H_Provider_IVR,
 -- were handled by the Dialogflow bot, never reached an agent, ended in the IVR,
