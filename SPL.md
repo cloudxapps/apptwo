@@ -239,3 +239,25 @@ index=telecom Environment="Genesys-bcbsmprd" detail-type="v2.operations.events.{
 - [Media Helper Required threshold](https://developer.genesys.cloud/platform/operational-event-catalog/telephony/telephony-0009)
 - [LIMIT-0002 behaviour](https://developer.genesys.cloud/platform/operational-event-catalog/limit/limit-0002)
 - [Forum report on ARCHITECT-0002](https://community.genesys.com/discussion/eventbridge-not-receiving-events-for-topic-v2operationseventsid)
+
+
+index=telecom Environment="Genesys-bcbsmdev" detail-type="v2.operations.events.{id}" earliest=-24h
+| spath output=entityEventId path=detail.eventBody.eventEntity.id
+| spath output=bodyEventId path=detail.eventBody.id
+| eval eventId=coalesce(entityEventId,bodyEventId,"NOT FOUND")
+| stats count latest(_time) AS lastSeen latest(_raw) AS sample BY eventId
+| convert ctime(lastSeen)
+
+index=telecom Environment="Genesys-bcbsmdev" detail-type="v2.operations.events.{id}" earliest=-24h
+| spath output=entityEventId path=detail.eventBody.eventEntity.id
+| spath output=bodyEventId path=detail.eventBody.id
+| spath output=eventName path=detail.eventBody.eventEntity.name
+| spath output=entityName path=detail.eventBody.entityName
+| spath output=entityId path=detail.eventBody.entityId
+| spath output=conversationId path=detail.eventBody.conversationId
+| eval eventId=coalesce(entityEventId,bodyEventId)
+| search eventId IN ("AUDIOHOOK-0004","AUDIOHOOK-0005","AUDIOHOOK-0006","AUDIOHOOK-0008","AUDIOHOOK-0009","ARCHITECT-0002","INTEGRATION-0001","LIMIT-0001","LIMIT-0002","TELEPHONY-0005","TELEPHONY-0006","TELEPHONY-0007","TELEPHONY-0008","TELEPHONY-0009","TELEPHONY-0010")
+| table _time eventId eventName entityName entityId conversationId
+| sort - _time
+
+
